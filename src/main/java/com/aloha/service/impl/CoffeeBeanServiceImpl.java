@@ -37,6 +37,7 @@ import java.util.concurrent.TimeUnit;
  * <h3>缓存设计</h3>
  * <pre>
  * 单条缓存：aloha:coffee-bean:{userId}:{id}          TTL=1h    写操作精准删除
+ * 空值缓存：aloha:coffee-bean:{userId}:{id}          TTL=30s   防穿透，值=__NULL__
  * 列表缓存：aloha:coffee-bean:page:{userId}:v{ver}:{hash}  TTL=5min  版本号批量失效
  * 归档缓存：aloha:coffee-bean:archived:{userId}:v{ver}:{hash}  TTL=5min
  * 版本号：  aloha:coffee-bean:version:{userId}        升降级      写操作 INCR
@@ -53,6 +54,10 @@ public class CoffeeBeanServiceImpl implements CoffeeBeanService {
     private static final Duration SINGLE_TTL = Duration.ofHours(1);
     /** 列表缓存 TTL：5 分钟 */
     private static final Duration LIST_TTL = Duration.ofMinutes(5);
+    /** 空值标记，防缓存穿透 */
+    private static final String NULL_MARKER = "__NULL__";
+    /** 空值缓存 TTL：30 秒 */
+    private static final Duration NULL_TTL = Duration.ofSeconds(30);
 
     private final CoffeeBeanMapper coffeeBeanMapper;
     private final StringRedisTemplate redisTemplate;
@@ -78,13 +83,25 @@ public class CoffeeBeanServiceImpl implements CoffeeBeanService {
 
     @Override
     public CoffeeBeanVO findById(Long userId, Long id) {
-        String cacheKey = "aloha:coffee-bean:" + userId + ":" + id;
+        String cacheKey = buildSingleKey(userId, id);
         String cached = redisTemplate.opsForValue().get(cacheKey);
         if (cached != null) {
+            if (NULL_MARKER.equals(cached)) {
+                log.debug("命中空值缓存: {}", cacheKey);
+                throw new BusinessException("咖啡豆不存在");
+            }
             log.debug("命中单条缓存: {}", cacheKey);
             return deserialize(cached, CoffeeBeanVO.class);
         }
-        CoffeeBean bean = getOwnedBean(userId, id);
+        CoffeeBean bean;
+        try {
+            bean = getOwnedBean(userId, id);
+        } catch (BusinessException e) {
+            // 缓存空值防止穿透，短 TTL 30s 后自动过期
+            redisTemplate.opsForValue().set(cacheKey, NULL_MARKER, NULL_TTL);
+            log.debug("写入空值缓存: {}", cacheKey);
+            throw e;
+        }
         CoffeeBeanVO vo = toVO(bean);
         redisTemplate.opsForValue().set(cacheKey, serialize(vo), SINGLE_TTL);
         log.debug("写入单条缓存: {}", cacheKey);
@@ -222,9 +239,14 @@ public class CoffeeBeanServiceImpl implements CoffeeBeanService {
         log.debug("用户 {} 列表缓存版本号更新为 v{}", userId, newVersion);
     }
 
-    /** 精准删除单条缓存。 */
+    /** 构建单条缓存 Key。 */
+    private String buildSingleKey(Long userId, Long id) {
+        return "aloha:coffee-bean:" + userId + ":" + id;
+    }
+
+    /** 精准删除单条缓存（含空值标记）。 */
     private void deleteSingleCache(Long userId, Long id) {
-        String key = "aloha:coffee-bean:" + userId + ":" + id;
+        String key = buildSingleKey(userId, id);
         Boolean deleted = redisTemplate.delete(key);
         log.debug("删除单条缓存 {}: {}", key, deleted);
     }
