@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.aloha.mapper.CoffeeBeanMapper">
+
+    <select id="selectPageWithFilter" resultType="com.aloha.model.entity.CoffeeBean">
+        SELECT id, user_id, name, net_weight, price, roaster, estate, station,
+               roast_date, best_before, is_single_origin, origin, process, variety,
+               roast_level, flavor_notes, remark, archived, create_time, update_time
+        FROM coffee_bean
+        WHERE deleted = 0 AND archived = 0 AND user_id = #{userId}
+        <if test="query.keyword != null and query.keyword != ''">
+            AND (name LIKE CONCAT('%', #{query.keyword}, '%')
+                 OR roaster LIKE CONCAT('%', #{query.keyword}, '%')
+                 OR estate LIKE CONCAT('%', #{query.keyword}, '%'))
+        </if>
+        <if test="query.origin != null and query.origin != ''">
+            AND origin = #{query.origin}
+        </if>
+        <if test="query.process != null and query.process != ''">
+            AND process = #{query.process}
+        </if>
+        <if test="query.roastLevel != null and query.roastLevel != ''">
+            AND roast_level = #{query.roastLevel}
+        </if>
+        <if test="query.isSingleOrigin != null">
+            AND is_single_origin = #{query.isSingleOrigin}
+        </if>
+        ORDER BY create_time DESC
+    </select>
+
+    <select id="selectArchivedPage" resultType="com.aloha.model.entity.CoffeeBean">
+        SELECT id, user_id, name, net_weight, price, roaster, estate, station,
+               roast_date, best_before, is_single_origin, origin, process, variety,
+               roast_level, flavor_notes, remark, archived, create_time, update_time
+        FROM coffee_bean
+        WHERE deleted = 0 AND archived = 1 AND user_id = #{userId}
+        <if test="query.keyword != null and query.keyword != ''">
+            AND (name LIKE CONCAT('%', #{query.keyword}, '%')
+                 OR roaster LIKE CONCAT('%', #{query.keyword}, '%')
+                 OR estate LIKE CONCAT('%', #{query.keyword}, '%'))
+        </if>
+        <if test="query.origin != null and query.origin != ''">
+            AND origin = #{query.origin}
+        </if>
+        <if test="query.process != null and query.process != ''">
+            AND process = #{query.process}
+        </if>
+        <if test="query.roastLevel != null and query.roastLevel != ''">
+            AND roast_level = #{query.roastLevel}
+        </if>
+        <if test="query.isSingleOrigin != null">
+            AND is_single_origin = #{query.isSingleOrigin}
+        </if>
+        ORDER BY create_time DESC
+    </select>
+
+</mapper>

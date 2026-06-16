@@ -1,0 +1,21 @@
+spring:
+  application:
+    name: aloha
+  profiles:
+    active: dev
+
+server:
+  port: 8080
+  servlet:
+    context-path: /aloha
+
+springdoc:
+  api-docs:
+    enabled: false
+  swagger-ui:
+    enabled: false
+
+jwt:
+  secret: ${JWT_SECRET:aloha-default-secret-key-min-length-32}
+  access-expiration: 1800000
+  refresh-expiration: 604800000
