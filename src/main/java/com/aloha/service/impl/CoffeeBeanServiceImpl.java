@@ -70,14 +70,22 @@ public class CoffeeBeanServiceImpl implements CoffeeBeanService {
         String cacheKey = buildPageCacheKey(userId, "page", query);
         String cached = redisTemplate.opsForValue().get(cacheKey);
         if (cached != null) {
-            log.debug("命中列表缓存: {}", cacheKey);
-            return deserializePage(cached);
+            IPage<CoffeeBeanVO> result = deserializePage(cached);
+            if (result != null) {
+                log.debug("命中列表缓存: {}", cacheKey);
+                return result;
+            }
+            log.warn("列表缓存反序列化失败，删除脏缓存并降级查库: {}", cacheKey);
+            redisTemplate.delete(cacheKey);
         }
         Page<CoffeeBean> page = new Page<>(query.getPage(), query.getSize());
         Page<CoffeeBean> result = coffeeBeanMapper.selectPageWithFilter(page, userId, query);
         IPage<CoffeeBeanVO> voPage = result.convert(this::toVO);
-        redisTemplate.opsForValue().set(cacheKey, serialize(voPage), LIST_TTL);
-        log.debug("写入列表缓存: {}", cacheKey);
+        String json = serialize(voPage);
+        if (json != null) {
+            redisTemplate.opsForValue().set(cacheKey, json, LIST_TTL);
+            log.debug("写入列表缓存: {}", cacheKey);
+        }
         return voPage;
     }
 
@@ -90,21 +98,28 @@ public class CoffeeBeanServiceImpl implements CoffeeBeanService {
                 log.debug("命中空值缓存: {}", cacheKey);
                 throw new BusinessException("咖啡豆不存在");
             }
-            log.debug("命中单条缓存: {}", cacheKey);
-            return deserialize(cached, CoffeeBeanVO.class);
+            CoffeeBeanVO vo = deserialize(cached, CoffeeBeanVO.class);
+            if (vo != null) {
+                log.debug("命中单条缓存: {}", cacheKey);
+                return vo;
+            }
+            log.warn("单条缓存反序列化失败，删除脏缓存并降级查库: {}", cacheKey);
+            redisTemplate.delete(cacheKey);
         }
         CoffeeBean bean;
         try {
             bean = getOwnedBean(userId, id);
         } catch (BusinessException e) {
-            // 缓存空值防止穿透，短 TTL 30s 后自动过期
             redisTemplate.opsForValue().set(cacheKey, NULL_MARKER, NULL_TTL);
             log.debug("写入空值缓存: {}", cacheKey);
             throw e;
         }
         CoffeeBeanVO vo = toVO(bean);
-        redisTemplate.opsForValue().set(cacheKey, serialize(vo), SINGLE_TTL);
-        log.debug("写入单条缓存: {}", cacheKey);
+        String json = serialize(vo);
+        if (json != null) {
+            redisTemplate.opsForValue().set(cacheKey, json, SINGLE_TTL);
+            log.debug("写入单条缓存: {}", cacheKey);
+        }
         return vo;
     }
 
@@ -113,14 +128,22 @@ public class CoffeeBeanServiceImpl implements CoffeeBeanService {
         String cacheKey = buildPageCacheKey(userId, "archived", query);
         String cached = redisTemplate.opsForValue().get(cacheKey);
         if (cached != null) {
-            log.debug("命中归档缓存: {}", cacheKey);
-            return deserializePage(cached);
+            IPage<CoffeeBeanVO> result = deserializePage(cached);
+            if (result != null) {
+                log.debug("命中归档缓存: {}", cacheKey);
+                return result;
+            }
+            log.warn("归档缓存反序列化失败，删除脏缓存并降级查库: {}", cacheKey);
+            redisTemplate.delete(cacheKey);
         }
         Page<CoffeeBean> page = new Page<>(query.getPage(), query.getSize());
         Page<CoffeeBean> result = coffeeBeanMapper.selectArchivedPage(page, userId, query);
         IPage<CoffeeBeanVO> voPage = result.convert(this::toVO);
-        redisTemplate.opsForValue().set(cacheKey, serialize(voPage), LIST_TTL);
-        log.debug("写入归档缓存: {}", cacheKey);
+        String json = serialize(voPage);
+        if (json != null) {
+            redisTemplate.opsForValue().set(cacheKey, json, LIST_TTL);
+            log.debug("写入归档缓存: {}", cacheKey);
+        }
         return voPage;
     }
 
