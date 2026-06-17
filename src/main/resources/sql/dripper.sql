@@ -1,0 +1,20 @@
+CREATE TABLE IF NOT EXISTS dripper (
+    id              BIGINT         NOT NULL PRIMARY KEY COMMENT '雪花主键',
+    user_id         BIGINT         NOT NULL COMMENT '用户ID',
+    name            VARCHAR(128)   NOT NULL COMMENT '滤杯名称',
+    material        VARCHAR(64)    DEFAULT NULL COMMENT '材质',
+    type            VARCHAR(64)    DEFAULT NULL COMMENT '滤杯类型',
+    brand           VARCHAR(128)   DEFAULT NULL COMMENT '品牌',
+    price           DECIMAL(10,2)  DEFAULT NULL COMMENT '购入价格',
+    purchase_date   DATE           DEFAULT NULL COMMENT '购入日期',
+    sort_order      INT            NOT NULL DEFAULT 0 COMMENT '排序序号',
+    remark          VARCHAR(512)   DEFAULT NULL COMMENT '备注',
+    archived        TINYINT        NOT NULL DEFAULT 0 COMMENT '1=已归档, 0=正常',
+    create_time     DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    update_time     DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    deleted         TINYINT        NOT NULL DEFAULT 0 COMMENT '逻辑删除: 0=未删除, 1=已删除',
+    INDEX idx_user_id (user_id),
+    INDEX idx_material (material),
+    INDEX idx_type (type),
+    INDEX idx_brand (brand)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='滤杯表';
