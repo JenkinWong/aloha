@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.aloha.mapper.DripperMapper">
+
+    <select id="selectPageWithFilter" resultType="com.aloha.model.entity.Dripper">
+        SELECT id, user_id, name, material, type, brand, price, purchase_date,
+               sort_order, remark, archived, create_time, update_time
+        FROM dripper
+        WHERE deleted = 0 AND archived = 0 AND user_id = #{userId}
+        <if test="query.keyword != null and query.keyword != ''">
+            AND (name LIKE CONCAT('%', #{query.keyword}, '%')
+                 OR brand LIKE CONCAT('%', #{query.keyword}, '%'))
+        </if>
+        <if test="query.material != null and query.material != ''">
+            AND material = #{query.material}
+        </if>
+        <if test="query.type != null and query.type != ''">
+            AND type = #{query.type}
+        </if>
+        <if test="query.brand != null and query.brand != ''">
+            AND brand = #{query.brand}
+        </if>
+        ORDER BY sort_order ASC, create_time DESC
+    </select>
+
+    <select id="selectArchivedPage" resultType="com.aloha.model.entity.Dripper">
+        SELECT id, user_id, name, material, type, brand, price, purchase_date,
+               sort_order, remark, archived, create_time, update_time
+        FROM dripper
+        WHERE deleted = 0 AND archived = 1 AND user_id = #{userId}
+        <if test="query.keyword != null and query.keyword != ''">
+            AND (name LIKE CONCAT('%', #{query.keyword}, '%')
+                 OR brand LIKE CONCAT('%', #{query.keyword}, '%'))
+        </if>
+        <if test="query.material != null and query.material != ''">
+            AND material = #{query.material}
+        </if>
+        <if test="query.type != null and query.type != ''">
+            AND type = #{query.type}
+        </if>
+        <if test="query.brand != null and query.brand != ''">
+            AND brand = #{query.brand}
+        </if>
+        ORDER BY sort_order ASC, create_time DESC
+    </select>
+
+</mapper>
