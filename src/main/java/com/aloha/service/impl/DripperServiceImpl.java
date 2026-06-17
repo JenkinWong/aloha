@@ -111,6 +111,7 @@ public class DripperServiceImpl implements DripperService {
     @Transactional(rollbackFor = Exception.class)
     public void updateSort(Long userId, Long id, DripperSortRequest request) {
         Dripper dripper = getOwnedDripper(userId, id);
+        checkNotArchived(dripper);
         dripper.setSortOrder(request.getTargetPosition());
         dripperMapper.updateById(dripper);
     }
