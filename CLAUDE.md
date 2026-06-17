@@ -334,12 +334,113 @@ src/test/java/com/aloha/
 - 分页插件：`PaginationInnerInterceptor(DbType.MYSQL)`，依赖 `mybatis-plus-jsqlparser`
 - 字段自动填充：`MyMetaObjectHandler` 处理 `createTime` / `updateTime`
 
-### Redis
-- Key 格式：`应用名:模块名:业务:标识`，例：`aloha:auth:refresh:123`
-- **所有 Key 必须设置过期时间（TTL）**，禁止持久保留
-- 序列化：使用 `StringRedisTemplate` + JSON 序列化器
+### Redis 缓存规范
 
-### Spring Security
+#### 客户端与序列化
+- 客户端：Lettuce（Spring Boot 默认）
+- 模板：**必须**使用 `StringRedisTemplate`（`RedisConfig` 中配置了 JSON 序列化器）
+- **禁止**使用 `RedisTemplate<Object, Object>` 或 JDK 序列化
+
+#### Key 命名规范
+- 格式：`应用名:模块:业务:标识`
+- 分隔符统一为冒号 `:`，禁止混用 `:` 和 `::` 或 `/`
+- 示例：
+
+| Key | 说明 |
+|-----|------|
+| `aloha:auth:refresh:{userId}` | 用户 refresh token |
+| `aloha:coffee-bean:{userId}:{id}` | 咖啡豆单条缓存 |
+| `aloha:coffee-bean:page:{userId}:v{ver}:{hash}` | 咖啡豆列表缓存 |
+| `aloha:coffee-bean:version:{userId}` | 列表缓存版本号 |
+
+#### 缓存模式：Cache Aside（默认）
+- **读**：先查缓存 → 命中返回 → 未命中查 DB → 写缓存 → 返回
+- **写**：先写 DB → 再失效缓存（**禁止**先删缓存再写 DB）
+- **禁止**使用 Spring Cache 抽象（`@Cacheable` / `@CacheEvict`）做复杂业务缓存，简单 KV 可酌情使用
+
+#### TTL 设计原则
+| 缓存类型 | 建议 TTL | 理由 |
+|----------|----------|------|
+| 单条详情 | 30min ~ 1h | 数据变更频率低，较长时间减少 DB 压力 |
+| 列表/分页 | 3min ~ 5min | 分页数据受新增/删除影响大，短 TTL 保证新鲜度 |
+| 空值标记 | 30s ~ 1min | 防穿透，短期拦截即可，过长会延迟"数据出现" |
+| 版本号/计数器 | ≥ 24h | 远大于关联缓存 TTL，避免意外过期 |
+| 认证 Token | 按业务（7d） | 与 JWT 有效期对齐 |
+
+- **所有 Key 必须设置 TTL**，严禁持久保留（`TimeUnit` / `Duration` 均可）
+- **所有 TTL 必须定义为 `static final` 常量**，禁止魔法数字
+
+#### 缓存穿透防护（Null Object Pattern）
+- 查询不存在的 ID 时，**必须**缓存空值标记（如 `"__NULL__"`），设短 TTL（30s~1min）
+- 命中空值缓存时直接返回"不存在"，不再穿透到数据库
+- 空值标记定义为 `private static final String` 常量
+
+```java
+// 反序列化侧 — 命中空值标记直接拦截
+if (NULL_MARKER.equals(cached)) {
+    throw new BusinessException("资源不存在");
+}
+// 序列化侧 — 查不到资源时缓存空值
+try {
+    bean = queryFromDB(id);
+} catch (BusinessException e) {
+    redisTemplate.opsForValue().set(key, NULL_MARKER, NULL_TTL);
+    throw e;
+}
+```
+
+#### 列表缓存批量失效（版本号机制）
+- 列表/分页缓存参数组合多、无法逐 key 删除，**必须**用版本号实现批量失效
+- 写操作 `INCR` 版本号使旧 key 不可达，由 TTL 自然淘汰
+- **禁止**使用 `KEYS *` 或 `SCAN` 遍历删除（阻塞 Redis）
+- 版本号初始化必须用 `setIfAbsent`，TTL 设为远大于列表缓存 TTL 的值
+
+```java
+// 构建 key 时嵌入版本号
+long version = getOrInitVersion(userId);
+String key = "aloha:module:page:" + userId + ":v" + version + ":" + queryHash;
+
+// 写操作 — INCR 版本号批量失效
+redisTemplate.opsForValue().increment(versionKey, 1);
+```
+
+#### 序列化/反序列化安全（纵深防御）
+- **序列化失败**（`serialize` 返回 null）：**禁止**将 null 写入缓存，必须跳过 set 操作，业务正常返回 DB 数据
+- **反序列化失败**（`deserialize` 返回 null）：**必须**删除该脏 key（防止持续命中脏数据），`log.warn` 记录，降级查 DB
+- 序列化/反序列化方法本身失败时 **必须** `log.error("msg", e)` 输出完整堆栈
+- 使用 Jackson `ObjectMapper` + `TypeReference` 处理泛型反序列化（如 `Page<T>`）
+
+#### Redis 不可用容错
+- 读缓存操作 **必须** try-catch，Redis 不可用时降级查 DB，不得阻断主流程
+- 写缓存/失效缓存操作 **必须** try-catch，异常仅记录 ERROR 日志，不得回滚数据库事务
+- 降级行为需记录 WARN 日志
+
+#### 测试
+- 单元测试允许 Mock `StringRedisTemplate`
+- 集成测试允许使用 Testcontainers Redis 或 Embedded Redis
+- **禁止**连接生产 Redis 进行测试
+
+#### 禁止事项
+- **禁止**在 Service 层直接操作 `Jedis` / `Lettuce` 原生连接
+- **禁止**使用 `KEYS *` 或 `SCAN` 做业务缓存失效
+- **禁止**将缓存 TTL 硬编码为魔法数字
+- **禁止**序列化失败后将 null 写入缓存（产生脏数据）
+- **禁止**缓存 Key 不设 TTL（导致内存泄漏）
+- **禁止**在缓存中存储用户密码、Token 明文等敏感信息（Token 可存，密码不可）
+- **禁止**先删缓存再写 DB（导致并发下读到旧数据回填缓存）
+
+### Spring 事务管理
+- 事务注解：**仅**在 Service 层使用 `@Transactional`，Controller 与 Mapper 层禁止使用
+- 写操作（insert/update/delete）：**必须**标注 `@Transactional(rollbackFor = Exception.class)`，确保任意异常触发回滚
+- 纯读操作：**禁止**标注 `@Transactional`，Spring 不会为读操作开启事务，减少不必要的 AOP 开销
+- 事务边界：一次 RPC / 一次 Controller 请求 = 一次事务，**禁止**跨请求共享事务
+- **禁止**在事务内执行以下阻塞操作：
+  - 远程 HTTP / RPC 调用
+  - 大文件 IO
+  - 发送消息（MQ / 邮件 / 短信）
+  - 长时间持锁的 Redis 操作
+- **禁止**使用 `Propagation.REQUIRES_NEW` 嵌套事务（除非你确切知道为何需要独立的物理事务）
+- **禁止**在 Service 中捕获异常后吞掉——要么抛出去触发回滚，要么显式 `TransactionAspectSupport.currentTransactionStatus().setRollbackOnly()`
 - 默认所有接口需鉴权，白名单在 `SecurityConfig` 中显式放行
 - 方法级权限用 `@PreAuthorize("hasAuthority('...')")`
 - **禁止**在 Controller 中手动解析 JWT，统一通过 `SecurityUtils.getCurrentUserId()` 获取当前用户

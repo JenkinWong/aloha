@@ -1,6 +1,7 @@
 package com.aloha.service.impl;
 
 import com.aloha.common.BusinessException;
+import com.aloha.common.CacheVersionManager;
 import com.aloha.mapper.CoffeeBeanMapper;
 import com.aloha.model.dto.CoffeeBeanCreateRequest;
 import com.aloha.model.dto.CoffeeBeanPageQuery;
@@ -10,10 +11,15 @@ import com.aloha.model.vo.CoffeeBeanVO;
 import com.aloha.service.CoffeeBeanService;
 import com.baomidou.mybatisplus.core.metadata.IPage;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.Duration;
 import java.time.format.DateTimeFormatter;
 
 /**
@@ -25,28 +31,126 @@ import java.time.format.DateTimeFormatter;
  *   <li><b>逻辑删除</b> — MyBatis Plus {@code @TableLogic} 自动处理</li>
  *   <li><b>物理分页</b> — 列表查询走 {@link Page} + MySQL LIMIT，禁止内存分页</li>
  *   <li><b>归档</b> — 归档后不可编辑/删除/克隆，list 不可见，需先还原</li>
+ *   <li><b>缓存</b> — Cache Aside 模式，写操作后精准失效，版本号批量淘汰列表缓存</li>
  * </ul>
+ *
+ * <h3>缓存设计</h3>
+ * <pre>
+ * 单条缓存：aloha:coffee-bean:{userId}:{id}          TTL=1h    写操作精准删除
+ * 空值缓存：aloha:coffee-bean:{userId}:{id}          TTL=30s   防穿透，值=__NULL__
+ * 列表缓存：aloha:coffee-bean:page:{userId}:v{ver}:{hash}  TTL=5min  版本号批量失效
+ * 归档缓存：aloha:coffee-bean:archived:{userId}:v{ver}:{hash}  TTL=5min
+ * 版本号：  aloha:coffee-bean:version:{userId}        升降级      写操作 INCR
+ * </pre>
  */
+@Slf4j
 @Service
 @RequiredArgsConstructor
 public class CoffeeBeanServiceImpl implements CoffeeBeanService {
 
     private static final DateTimeFormatter DATE_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd");
 
+    /** 单条缓存 TTL：1 小时 */
+    private static final Duration SINGLE_TTL = Duration.ofHours(1);
+    /** 列表缓存 TTL：5 分钟 */
+    private static final Duration LIST_TTL = Duration.ofMinutes(5);
+    /** 版本号 TTL：24 小时（远大于列表缓存 TTL） */
+    private static final Duration VERSION_TTL = Duration.ofHours(24);
+    /** 空值标记，防缓存穿透 */
+    private static final String NULL_MARKER = "__NULL__";
+    /** 空值缓存 TTL：30 秒 */
+    private static final Duration NULL_TTL = Duration.ofSeconds(30);
+
     private final CoffeeBeanMapper coffeeBeanMapper;
+    private final StringRedisTemplate redisTemplate;
+    private final ObjectMapper objectMapper;
+    private final CacheVersionManager versionManager;
+
+    // ==================== 查询（带缓存） ====================
 
     @Override
     public IPage<CoffeeBeanVO> page(Long userId, CoffeeBeanPageQuery query) {
+        String cacheKey = buildPageCacheKey(userId, "page", query);
+        String cached = redisTemplate.opsForValue().get(cacheKey);
+        if (cached != null) {
+            IPage<CoffeeBeanVO> result = deserializePage(cached);
+            if (result != null) {
+                log.debug("命中列表缓存: {}", cacheKey);
+                return result;
+            }
+            log.warn("列表缓存反序列化失败，删除脏缓存并降级查库: {}", cacheKey);
+            redisTemplate.delete(cacheKey);
+        }
         Page<CoffeeBean> page = new Page<>(query.getPage(), query.getSize());
         Page<CoffeeBean> result = coffeeBeanMapper.selectPageWithFilter(page, userId, query);
-        return result.convert(this::toVO);
+        IPage<CoffeeBeanVO> voPage = result.convert(this::toVO);
+        String json = serialize(voPage);
+        if (json != null) {
+            redisTemplate.opsForValue().set(cacheKey, json, LIST_TTL);
+            log.debug("写入列表缓存: {}", cacheKey);
+        }
+        return voPage;
     }
 
     @Override
     public CoffeeBeanVO findById(Long userId, Long id) {
-        CoffeeBean bean = getOwnedBean(userId, id);
-        return toVO(bean);
+        String cacheKey = buildSingleKey(userId, id);
+        String cached = redisTemplate.opsForValue().get(cacheKey);
+        if (cached != null) {
+            if (NULL_MARKER.equals(cached)) {
+                log.debug("命中空值缓存: {}", cacheKey);
+                throw new BusinessException("咖啡豆不存在");
+            }
+            CoffeeBeanVO vo = deserialize(cached, CoffeeBeanVO.class);
+            if (vo != null) {
+                log.debug("命中单条缓存: {}", cacheKey);
+                return vo;
+            }
+            log.warn("单条缓存反序列化失败，删除脏缓存并降级查库: {}", cacheKey);
+            redisTemplate.delete(cacheKey);
+        }
+        CoffeeBean bean;
+        try {
+            bean = getOwnedBean(userId, id);
+        } catch (BusinessException e) {
+            redisTemplate.opsForValue().set(cacheKey, NULL_MARKER, NULL_TTL);
+            log.debug("写入空值缓存: {}", cacheKey);
+            throw e;
+        }
+        CoffeeBeanVO vo = toVO(bean);
+        String json = serialize(vo);
+        if (json != null) {
+            redisTemplate.opsForValue().set(cacheKey, json, SINGLE_TTL);
+            log.debug("写入单条缓存: {}", cacheKey);
+        }
+        return vo;
     }
+
+    @Override
+    public IPage<CoffeeBeanVO> archivedPage(Long userId, CoffeeBeanPageQuery query) {
+        String cacheKey = buildPageCacheKey(userId, "archived", query);
+        String cached = redisTemplate.opsForValue().get(cacheKey);
+        if (cached != null) {
+            IPage<CoffeeBeanVO> result = deserializePage(cached);
+            if (result != null) {
+                log.debug("命中归档缓存: {}", cacheKey);
+                return result;
+            }
+            log.warn("归档缓存反序列化失败，删除脏缓存并降级查库: {}", cacheKey);
+            redisTemplate.delete(cacheKey);
+        }
+        Page<CoffeeBean> page = new Page<>(query.getPage(), query.getSize());
+        Page<CoffeeBean> result = coffeeBeanMapper.selectArchivedPage(page, userId, query);
+        IPage<CoffeeBeanVO> voPage = result.convert(this::toVO);
+        String json = serialize(voPage);
+        if (json != null) {
+            redisTemplate.opsForValue().set(cacheKey, json, LIST_TTL);
+            log.debug("写入归档缓存: {}", cacheKey);
+        }
+        return voPage;
+    }
+
+    // ==================== 写操作（含缓存失效） ====================
 
     @Override
     @Transactional(rollbackFor = Exception.class)
@@ -55,6 +159,7 @@ public class CoffeeBeanServiceImpl implements CoffeeBeanService {
         bean.setUserId(userId);
         fillBean(bean, request);
         coffeeBeanMapper.insert(bean);
+        versionManager.invalidate("coffee-bean", userId);
         return toVO(bean);
     }
 
@@ -65,6 +170,8 @@ public class CoffeeBeanServiceImpl implements CoffeeBeanService {
         checkNotArchived(bean);
         fillBean(bean, request);
         coffeeBeanMapper.updateById(bean);
+        versionManager.invalidate("coffee-bean", userId);
+        deleteSingleCache(userId, id);
         return toVO(bean);
     }
 
@@ -74,6 +181,8 @@ public class CoffeeBeanServiceImpl implements CoffeeBeanService {
         CoffeeBean bean = getOwnedBean(userId, id);
         checkNotArchived(bean);
         coffeeBeanMapper.deleteById(id);
+        versionManager.invalidate("coffee-bean", userId);
+        deleteSingleCache(userId, id);
     }
 
     @Override
@@ -89,6 +198,7 @@ public class CoffeeBeanServiceImpl implements CoffeeBeanService {
         cloned.setDeleted(null);
         cloned.setArchived(0);
         coffeeBeanMapper.insert(cloned);
+        versionManager.invalidate("coffee-bean", userId);
         return toVO(cloned);
     }
 
@@ -98,6 +208,8 @@ public class CoffeeBeanServiceImpl implements CoffeeBeanService {
         CoffeeBean bean = getOwnedBean(userId, id);
         bean.setArchived(1);
         coffeeBeanMapper.updateById(bean);
+        versionManager.invalidate("coffee-bean", userId);
+        deleteSingleCache(userId, id);
     }
 
     @Override
@@ -106,14 +218,73 @@ public class CoffeeBeanServiceImpl implements CoffeeBeanService {
         CoffeeBean bean = getOwnedBean(userId, id);
         bean.setArchived(0);
         coffeeBeanMapper.updateById(bean);
+        versionManager.invalidate("coffee-bean", userId);
+        deleteSingleCache(userId, id);
     }
 
-    @Override
-    public IPage<CoffeeBeanVO> archivedPage(Long userId, CoffeeBeanPageQuery query) {
-        Page<CoffeeBean> page = new Page<>(query.getPage(), query.getSize());
-        Page<CoffeeBean> result = coffeeBeanMapper.selectArchivedPage(page, userId, query);
-        return result.convert(this::toVO);
+    // ==================== 缓存工具方法 ====================
+
+    /**
+     * 构建列表缓存 Key。
+     * 格式：aloha:coffee-bean:{type}:{userId}:v{version}:{queryHash}
+     * <p>
+     * 版本号机制：每个用户维护一个版本号，写操作 INCR 版本号，
+     * 旧版本列表缓存自动不可达，由 TTL 自然淘汰，避免逐条扫描删除。
+     */
+    private String buildPageCacheKey(Long userId, String type, CoffeeBeanPageQuery query) {
+        long version = versionManager.getOrInit("coffee-bean", userId, VERSION_TTL);
+        String hash = query.getPage() + "_"
+                + query.getSize() + "_"
+                + (query.getKeyword() != null ? query.getKeyword() : "") + "_"
+                + (query.getOrigin() != null ? query.getOrigin() : "") + "_"
+                + (query.getProcess() != null ? query.getProcess() : "") + "_"
+                + (query.getRoastLevel() != null ? query.getRoastLevel() : "") + "_"
+                + (query.getIsSingleOrigin() != null ? query.getIsSingleOrigin() : "");
+        return "aloha:coffee-bean:" + type + ":" + userId + ":v" + version + ":" + hash;
     }
+
+    /** 构建单条缓存 Key。 */
+    private String buildSingleKey(Long userId, Long id) {
+        return "aloha:coffee-bean:" + userId + ":" + id;
+    }
+
+    /** 精准删除单条缓存（含空值标记）。 */
+    private void deleteSingleCache(Long userId, Long id) {
+        String key = buildSingleKey(userId, id);
+        Boolean deleted = redisTemplate.delete(key);
+        log.debug("删除单条缓存 {}: {}", key, deleted);
+    }
+
+    // ==================== 序列化 ====================
+
+    private String serialize(Object obj) {
+        try {
+            return objectMapper.writeValueAsString(obj);
+        } catch (Exception e) {
+            log.error("缓存序列化失败", e);
+            return null;
+        }
+    }
+
+    private <T> T deserialize(String json, Class<T> clazz) {
+        try {
+            return objectMapper.readValue(json, clazz);
+        } catch (Exception e) {
+            log.error("缓存反序列化失败", e);
+            return null;
+        }
+    }
+
+    private IPage<CoffeeBeanVO> deserializePage(String json) {
+        try {
+            return objectMapper.readValue(json, new TypeReference<Page<CoffeeBeanVO>>() {});
+        } catch (Exception e) {
+            log.error("列表缓存反序列化失败", e);
+            return null;
+        }
+    }
+
+    // ==================== 复用方法 ====================
 
     /**
      * 获取属于当前用户的咖啡豆。
