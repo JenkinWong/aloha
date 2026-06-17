@@ -1,6 +1,7 @@
 package com.aloha.service.impl;
 
 import com.aloha.common.BusinessException;
+import com.aloha.common.CacheVersionManager;
 import com.aloha.mapper.CoffeeBeanMapper;
 import com.aloha.model.dto.CoffeeBeanCreateRequest;
 import com.aloha.model.dto.CoffeeBeanPageQuery;
@@ -20,7 +21,6 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Duration;
 import java.time.format.DateTimeFormatter;
-import java.util.concurrent.TimeUnit;
 
 /**
  * 咖啡豆服务实现。
@@ -54,6 +54,8 @@ public class CoffeeBeanServiceImpl implements CoffeeBeanService {
     private static final Duration SINGLE_TTL = Duration.ofHours(1);
     /** 列表缓存 TTL：5 分钟 */
     private static final Duration LIST_TTL = Duration.ofMinutes(5);
+    /** 版本号 TTL：24 小时（远大于列表缓存 TTL） */
+    private static final Duration VERSION_TTL = Duration.ofHours(24);
     /** 空值标记，防缓存穿透 */
     private static final String NULL_MARKER = "__NULL__";
     /** 空值缓存 TTL：30 秒 */
@@ -62,6 +64,7 @@ public class CoffeeBeanServiceImpl implements CoffeeBeanService {
     private final CoffeeBeanMapper coffeeBeanMapper;
     private final StringRedisTemplate redisTemplate;
     private final ObjectMapper objectMapper;
+    private final CacheVersionManager versionManager;
 
     // ==================== 查询（带缓存） ====================
 
@@ -156,7 +159,7 @@ public class CoffeeBeanServiceImpl implements CoffeeBeanService {
         bean.setUserId(userId);
         fillBean(bean, request);
         coffeeBeanMapper.insert(bean);
-        invalidateListCache(userId);
+        versionManager.invalidate("coffee-bean", userId);
         return toVO(bean);
     }
 
@@ -167,7 +170,7 @@ public class CoffeeBeanServiceImpl implements CoffeeBeanService {
         checkNotArchived(bean);
         fillBean(bean, request);
         coffeeBeanMapper.updateById(bean);
-        invalidateListCache(userId);
+        versionManager.invalidate("coffee-bean", userId);
         deleteSingleCache(userId, id);
         return toVO(bean);
     }
@@ -178,7 +181,7 @@ public class CoffeeBeanServiceImpl implements CoffeeBeanService {
         CoffeeBean bean = getOwnedBean(userId, id);
         checkNotArchived(bean);
         coffeeBeanMapper.deleteById(id);
-        invalidateListCache(userId);
+        versionManager.invalidate("coffee-bean", userId);
         deleteSingleCache(userId, id);
     }
 
@@ -195,7 +198,7 @@ public class CoffeeBeanServiceImpl implements CoffeeBeanService {
         cloned.setDeleted(null);
         cloned.setArchived(0);
         coffeeBeanMapper.insert(cloned);
-        invalidateListCache(userId);
+        versionManager.invalidate("coffee-bean", userId);
         return toVO(cloned);
     }
 
@@ -205,7 +208,7 @@ public class CoffeeBeanServiceImpl implements CoffeeBeanService {
         CoffeeBean bean = getOwnedBean(userId, id);
         bean.setArchived(1);
         coffeeBeanMapper.updateById(bean);
-        invalidateListCache(userId);
+        versionManager.invalidate("coffee-bean", userId);
         deleteSingleCache(userId, id);
     }
 
@@ -215,7 +218,7 @@ public class CoffeeBeanServiceImpl implements CoffeeBeanService {
         CoffeeBean bean = getOwnedBean(userId, id);
         bean.setArchived(0);
         coffeeBeanMapper.updateById(bean);
-        invalidateListCache(userId);
+        versionManager.invalidate("coffee-bean", userId);
         deleteSingleCache(userId, id);
     }
 
@@ -229,7 +232,7 @@ public class CoffeeBeanServiceImpl implements CoffeeBeanService {
      * 旧版本列表缓存自动不可达，由 TTL 自然淘汰，避免逐条扫描删除。
      */
     private String buildPageCacheKey(Long userId, String type, CoffeeBeanPageQuery query) {
-        long version = getOrInitVersion(userId);
+        long version = versionManager.getOrInit("coffee-bean", userId, VERSION_TTL);
         String hash = query.getPage() + "_"
                 + query.getSize() + "_"
                 + (query.getKeyword() != null ? query.getKeyword() : "") + "_"
@@ -238,28 +241,6 @@ public class CoffeeBeanServiceImpl implements CoffeeBeanService {
                 + (query.getRoastLevel() != null ? query.getRoastLevel() : "") + "_"
                 + (query.getIsSingleOrigin() != null ? query.getIsSingleOrigin() : "");
         return "aloha:coffee-bean:" + type + ":" + userId + ":v" + version + ":" + hash;
-    }
-
-    /** 获取用户版本号，不存在则初始化为 1。 */
-    private long getOrInitVersion(Long userId) {
-        String versionKey = "aloha:coffee-bean:version:" + userId;
-        String value = redisTemplate.opsForValue().get(versionKey);
-        if (value != null) {
-            return Long.parseLong(value);
-        }
-        // 不存在时初始化，TTL 设长一些避免 key 泄露
-        redisTemplate.opsForValue().setIfAbsent(versionKey, "1", Duration.ofHours(24));
-        return 1L;
-    }
-
-    /**
-     * 失效指定用户的所有列表缓存（版本号 +1）。
-     * 注意：只 INCR 版本号，旧 key 由 TTL 自动过期，无需 KEYS/SCAN 遍历删除。
-     */
-    private void invalidateListCache(Long userId) {
-        String versionKey = "aloha:coffee-bean:version:" + userId;
-        Long newVersion = redisTemplate.opsForValue().increment(versionKey, 1);
-        log.debug("用户 {} 列表缓存版本号更新为 v{}", userId, newVersion);
     }
 
     /** 构建单条缓存 Key。 */
